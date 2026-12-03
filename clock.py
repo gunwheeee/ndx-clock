@@ -13,6 +13,7 @@ FIRE_WINDOW = 600
 LATE_GRACE = 4 * 3600
 GUARD = (os.environ.get("GUARD_INPUT") or "").strip() == "1"
 GUARD_H, GUARD_M = 9, 15  # 哨兵复查时间（北京时间）
+EARLY_GRACE = 60  # 最多容忍提前 60 秒；再早就算「还没到」，交给下一棒继续睡
   # 迟到容忍：跑晚了也要发，交给 daily.yml 的窗口+去重兜住
 CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
@@ -116,7 +117,7 @@ def main():
         return
 
     offset = time.time() - target.timestamp()
-    reached = -FIRE_WINDOW <= offset <= LATE_GRACE
+    reached = -EARLY_GRACE <= offset <= LATE_GRACE
     log("醒来 %s | 相对目标 %+d 秒 | 可派发=%s" % (datetime.now(BJT).strftime("%F %T"), offset, reached))
 
     if reached:
