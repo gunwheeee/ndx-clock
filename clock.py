@@ -13,13 +13,23 @@ FIRE_WINDOW = 600
 LATE_GRACE = 4 * 3600
 GUARD = (os.environ.get("GUARD_INPUT") or "").strip() == "1"
 GUARD_H, GUARD_M = 9, 15  # 哨兵复查时间（北京时间）
-EARLY_GRACE = 60  # 最多容忍提前 60 秒；再早就算「还没到」，交给下一棒继续睡
+EARLY_GRACE = 60
+BEAT_SEC = 30 * 60  # 心跳间隔：睡眠期间每 30 分钟留一行日志，用于判断长睡是否被掐断
+  # 最多容忍提前 60 秒；再早就算「还没到」，交给下一棒继续睡
   # 迟到容忍：跑晚了也要发，交给 daily.yml 的窗口+去重兜住
 CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
 
 def log(m):
     print("[CLOCK] " + str(m), flush=True)
+
+
+def diag(m):
+    """诊断埋点：只写日志，任何情况下都不抛异常，绝不影响主流程。"""
+    try:
+        print("[DIAG] " + str(m), flush=True)
+    except Exception:
+        pass
 
 
 def next_target(after):
@@ -35,6 +45,7 @@ def next_target(after):
 def post(url, payload, tries=3):
     data = json.dumps(payload).encode()
     last = "unknown"
+    t_post = time.time()
     for i in range(tries):
         req = urllib.request.Request(url, data=data, method="POST", headers={
             "Authorization": "Bearer " + PAT,
@@ -45,6 +56,7 @@ def post(url, payload, tries=3):
         try:
             with urllib.request.urlopen(req, timeout=25) as r:
                 if r.status == 204:
+                    diag("POST 成功 第%d次 耗时%.2fs" % (i + 1, time.time() - t_post))
                     return True
                 last = "HTTP %s" % r.status
         except urllib.error.HTTPError as e:
@@ -89,11 +101,21 @@ def main():
             log("target 参数无法解析，改用默认目标")
     depth = int(os.environ.get("DEPTH_INPUT") or 0)
     log("现在 %s | 目标 %s | 深度 %d | 链 %s" % (now.strftime("%F %T"), target.strftime("%F %T %a"), depth, CHAIN))
+    t_start = time.time()
+    diag("启动 run=%s attempt=%s event=%s ref=%s" % (
+        os.environ.get("GITHUB_RUN_ID", "local"),
+        os.environ.get("GITHUB_RUN_ATTEMPT", "1"),
+        os.environ.get("GITHUB_EVENT_NAME", "-"),
+        os.environ.get("GITHUB_REF_NAME", "-")))
+    diag("参数 目标epoch=%d 目标北京=%s 距目标=%.0f分 本轮上限=%d分 guard=%s"
+         % (int(target.timestamp()), target.astimezone(BJT).strftime("%F %T %a"),
+            (target.timestamp() - time.time()) / 60, MAX_SLEEP // 60, GUARD))
     if depth > 4000:
         log("链条深度过大，主动停止")
         return
 
     deadline = time.time() + MAX_SLEEP
+    beat = time.time()
     while True:
         left = target.timestamp() - time.time()
         if left <= 5:
@@ -101,11 +123,16 @@ def main():
         if time.time() >= deadline:
             log("本轮睡满 5h20m，还剩 %.0f 分钟交给下一棒" % (left / 60))
             break
+        if time.time() - beat >= BEAT_SEC:
+            beat = time.time()
+            diag("心跳 已运行 %.0f 分 | 距目标 %.0f 分 | 距本轮上限 %.0f 分"
+                 % ((time.time() - t_start) / 60, left / 60, (deadline - time.time()) / 60))
         time.sleep(min(60, max(5, left)))
 
     if GUARD:
         day = target.astimezone(BJT).strftime("%Y-%m-%d")
         ok = archive_exists(day)
+        diag("哨兵目标日=%s 存档查询=%s" % (day, {True: "有", False: "无", None: "查不清"}[ok]))
         if ok is True:
             log("哨兵：%s 已有存档，不补发" % day)
         elif ok is False:
@@ -119,8 +146,11 @@ def main():
     offset = time.time() - target.timestamp()
     reached = -EARLY_GRACE <= offset <= LATE_GRACE
     log("醒来 %s | 相对目标 %+d 秒 | 可派发=%s" % (datetime.now(BJT).strftime("%F %T"), offset, reached))
+    diag("判定 offset=%+.1f分 提前上限=60秒 迟到上限=%d分 结果=%s"
+         % (offset / 60, LATE_GRACE // 60, reached))
 
     if reached:
+        diag("分支=到点派发")
         post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (SIGNAL_REPO, SIGNAL_WF), {"ref": "main"})
         log("已派发信号任务")
         # 哨兵：当天 09:15 复查是否真的发出去了；如果这一棒本身跑晚了，就等 10 分钟再查
@@ -136,8 +166,10 @@ def main():
             log("哨兵派出失败（不影响主链）：%s" % e)
         nxt = next_target(datetime.now(BJT) + timedelta(minutes=FIRE_WINDOW // 60 + 5))
     elif target.timestamp() > time.time():
+        diag("分支=换班 距目标还有 %.0f 分" % ((target.timestamp() - time.time()) / 60))
         nxt = target
     else:
+        diag("分支=过期跳过")
         log("目标已过期 %.0f 分钟，超过补发容忍 %d 分钟，跳过" % (-offset / 60, LATE_GRACE // 60))
         nxt = next_target(datetime.now(BJT))
 
@@ -145,6 +177,8 @@ def main():
     post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
          {"ref": "main", "inputs": {"target": str(int(nxt.timestamp())), "depth": str(depth + 1), "chain": CHAIN}})
     log("下一棒已派出")
+    diag("收尾 本棒总耗时 %.1f 分 | 下一棒目标 %s"
+         % ((time.time() - t_start) / 60, nxt.strftime("%F %T %a")))
 
 
 main()
