@@ -9,6 +9,7 @@ CLOCK_REPO, CLOCK_WF = "gunwheeee/ndx-clock", "clock.yml"
 TARGET_H, TARGET_M = 8, 50
 MAX_SLEEP = 5 * 3600 + 20 * 60
 FIRE_WINDOW = 600
+CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
 
 def log(m):
@@ -33,7 +34,7 @@ def post(url, payload, tries=3):
             "Authorization": "Bearer " + PAT,
             "Accept": "application/vnd.github+json",
             "Content-Type": "application/json",
-            "User-Agent": "ndx-clock",
+            "User-Agent": "ndx-clock-" + CHAIN,
         })
         try:
             with urllib.request.urlopen(req, timeout=25) as r:
@@ -63,7 +64,7 @@ def main():
         except Exception:
             log("target 参数无法解析，改用默认目标")
     depth = int(os.environ.get("DEPTH_INPUT") or 0)
-    log("现在 %s | 目标 %s | 深度 %d" % (now.strftime("%F %T"), target.strftime("%F %T %a"), depth))
+    log("现在 %s | 目标 %s | 深度 %d | 链 %s" % (now.strftime("%F %T"), target.strftime("%F %T %a"), depth, CHAIN))
     if depth > 4000:
         log("链条深度过大，主动停止")
         return
@@ -94,7 +95,7 @@ def main():
 
     log("下一棒目标 %s" % nxt.strftime("%F %T %a"))
     post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
-         {"ref": "main", "inputs": {"target": str(int(nxt.timestamp())), "depth": str(depth + 1)}})
+         {"ref": "main", "inputs": {"target": str(int(nxt.timestamp())), "depth": str(depth + 1), "chain": CHAIN}})
     log("下一棒已派出")
 
 
