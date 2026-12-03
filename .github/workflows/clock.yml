@@ -17,7 +17,7 @@ on:
         default: "a"
 
 concurrency:
-  group: clock-${{ github.event.inputs.chain || a }}
+  group: clock-${{ github.event.inputs.chain || 'a' }}
   cancel-in-progress: false
 
 jobs:
