@@ -1,5 +1,6 @@
 # 时钟：睡到北京工作日 08:50，派发信号任务，然后继续睡到第二天
 import json, os, sys, time, urllib.error, urllib.request
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 
 BJT = timezone(timedelta(hours=8))
@@ -9,7 +10,10 @@ CLOCK_REPO, CLOCK_WF = "gunwheeee/ndx-clock", "clock.yml"
 TARGET_H, TARGET_M = 8, 50
 MAX_SLEEP = 5 * 3600 + 20 * 60
 FIRE_WINDOW = 600
-LATE_GRACE = 4 * 3600  # 迟到容忍：跑晚了也要发，交给 daily.yml 的窗口+去重兜住
+LATE_GRACE = 4 * 3600
+GUARD = (os.environ.get("GUARD_INPUT") or "").strip() == "1"
+GUARD_H, GUARD_M = 9, 15  # 哨兵复查时间（北京时间）
+  # 迟到容忍：跑晚了也要发，交给 daily.yml 的窗口+去重兜住
 CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
 
@@ -52,6 +56,24 @@ def post(url, payload, tries=3):
     raise RuntimeError(last)
 
 
+def archive_exists(day):
+    """True=有存档 / False=确认没有 / None=查不清"""
+    url = "https://api.github.com/repos/%s/contents/%s?ref=main" % (
+        SIGNAL_REPO, quote("结果/%s.txt" % day))
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + PAT,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ndx-clock-guard",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return r.status == 200
+    except urllib.error.HTTPError as e:
+        return False if e.code == 404 else None
+    except Exception:
+        return None
+
+
 def main():
     if not PAT:
         log("缺少 GH_PAT")
@@ -80,6 +102,19 @@ def main():
             break
         time.sleep(min(60, max(5, left)))
 
+    if GUARD:
+        day = target.astimezone(BJT).strftime("%Y-%m-%d")
+        ok = archive_exists(day)
+        if ok is True:
+            log("哨兵：%s 已有存档，不补发" % day)
+        elif ok is False:
+            log("哨兵：%s 无存档，补发一次" % day)
+            post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (SIGNAL_REPO, SIGNAL_WF), {"ref": "main"})
+            log("哨兵已补发")
+        else:
+            log("哨兵：存档查询失败，保守起见不补发（避免重复推送）")
+        return
+
     offset = time.time() - target.timestamp()
     reached = -FIRE_WINDOW <= offset <= LATE_GRACE
     log("醒来 %s | 相对目标 %+d 秒 | 可派发=%s" % (datetime.now(BJT).strftime("%F %T"), offset, reached))
@@ -87,6 +122,17 @@ def main():
     if reached:
         post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (SIGNAL_REPO, SIGNAL_WF), {"ref": "main"})
         log("已派发信号任务")
+        # 哨兵：当天 09:15 复查是否真的发出去了；如果这一棒本身跑晚了，就等 10 分钟再查
+        g = target.astimezone(BJT).replace(hour=GUARD_H, minute=GUARD_M, second=0, microsecond=0)
+        if g.timestamp() <= time.time() + 60:
+            g = datetime.now(BJT) + timedelta(minutes=10)
+        try:
+            post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
+                 {"ref": "main", "inputs": {"target": str(int(g.timestamp())), "depth": "0",
+                                            "chain": CHAIN + "g", "guard": "1"}})
+            log("哨兵已派出，目标 %s" % g.strftime("%F %T"))
+        except Exception as e:
+            log("哨兵派出失败（不影响主链）：%s" % e)
         nxt = next_target(datetime.now(BJT) + timedelta(minutes=FIRE_WINDOW // 60 + 5))
     elif target.timestamp() > time.time():
         nxt = target
