@@ -11,9 +11,13 @@ on:
         description: "链条深度（追踪用）"
         required: false
         default: "0"
+      chain:
+        description: "链标识 a/b"
+        required: false
+        default: "a"
 
 concurrency:
-  group: clock-chain
+  group: clock-${{ github.event.inputs.chain || a }}
   cancel-in-progress: false
 
 jobs:
@@ -27,6 +31,7 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           TARGET_INPUT: ${{ github.event.inputs.target }}
           DEPTH_INPUT: ${{ github.event.inputs.depth }}
+          CHAIN_INPUT: ${{ github.event.inputs.chain }}
         run: |
           echo "UTC now: $(date -u)"
           python3 clock.py
