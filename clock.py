@@ -9,6 +9,7 @@ CLOCK_REPO, CLOCK_WF = "gunwheeee/ndx-clock", "clock.yml"
 TARGET_H, TARGET_M = 8, 50
 MAX_SLEEP = 5 * 3600 + 20 * 60
 FIRE_WINDOW = 600
+LATE_GRACE = 4 * 3600  # 迟到容忍：跑晚了也要发，交给 daily.yml 的窗口+去重兜住
 CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
 
@@ -80,8 +81,8 @@ def main():
         time.sleep(min(60, max(5, left)))
 
     offset = time.time() - target.timestamp()
-    reached = -FIRE_WINDOW <= offset <= FIRE_WINDOW
-    log("醒来 %s | 相对目标 %+d 秒 | 到点=%s" % (datetime.now(BJT).strftime("%F %T"), offset, reached))
+    reached = -FIRE_WINDOW <= offset <= LATE_GRACE
+    log("醒来 %s | 相对目标 %+d 秒 | 可派发=%s" % (datetime.now(BJT).strftime("%F %T"), offset, reached))
 
     if reached:
         post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (SIGNAL_REPO, SIGNAL_WF), {"ref": "main"})
@@ -90,7 +91,7 @@ def main():
     elif target.timestamp() > time.time():
         nxt = target
     else:
-        log("目标已过期 %.0f 分钟，跳过本次派发" % (-offset / 60))
+        log("目标已过期 %.0f 分钟，超过补发容忍 %d 分钟，跳过" % (-offset / 60, LATE_GRACE // 60))
         nxt = next_target(datetime.now(BJT))
 
     log("下一棒目标 %s" % nxt.strftime("%F %T %a"))
