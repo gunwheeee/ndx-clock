@@ -1,0 +1,32 @@
+name: clock
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "目标时间 epoch 秒；留空=下一个工作日北京 08:50"
+        required: false
+        default: ""
+      depth:
+        description: "链条深度（追踪用）"
+        required: false
+        default: "0"
+
+concurrency:
+  group: clock-chain
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: 睡到目标时间并派发
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          TARGET_INPUT: ${{ github.event.inputs.target }}
+          DEPTH_INPUT: ${{ github.event.inputs.depth }}
+        run: |
+          echo "UTC now: $(date -u)"
+          python3 clock.py
