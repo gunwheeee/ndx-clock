@@ -19,6 +19,10 @@ on:
         description: "1=哨兵模式（只复查存档，不传棒）"
         required: false
         default: ""
+      slot:
+        description: "槽位序号：目标时间 = 08:50 + slot×10 分钟"
+        required: false
+        default: "0"
 
 concurrency:
   group: clock-${{ github.event.inputs.chain || 'a' }}
@@ -37,6 +41,7 @@ jobs:
           DEPTH_INPUT: ${{ github.event.inputs.depth }}
           CHAIN_INPUT: ${{ github.event.inputs.chain }}
           GUARD_INPUT: ${{ github.event.inputs.guard }}
+          SLOT_INPUT: ${{ github.event.inputs.slot }}
         run: |
           echo "UTC now: $(date -u)"
           python3 clock.py
