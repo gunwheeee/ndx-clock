@@ -16,7 +16,7 @@ GUARD_H, GUARD_M = 9, 15  # 哨兵复查时间（北京时间）
 EARLY_GRACE = 60  # 最多容忍提前 60 秒；再早就算「还没到」，交给下一棒继续睡
 BEAT_SEC = 30 * 60  # 心跳间隔：每 30 分钟留一行日志，用于判断长睡是否被掐断
 SLOT = int((os.environ.get("SLOT_INPUT") or "0").strip() or 0)  # 本链的槽位序号
-SLOT_MIN = 10  # 槽位间隔：多条链错开 10 分钟，避免同一秒并发派发击穿 concurrency
+SLOT_MIN = 15  # 槽位间隔：实测信号任务要跑 7~9 分钟，错开 15 分钟才能让备份链看到存档
 CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
 
@@ -92,6 +92,22 @@ def archive_exists(day):
         return None
 
 
+def signal_busy():
+    """信号仓有没有 daily.yml 正在跑。True=在跑 / False=没在跑 / None=查不清"""
+    url = "https://api.github.com/repos/%s/actions/runs?status=in_progress&per_page=5" % SIGNAL_REPO
+    reqq = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + PAT,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ndx-clock-busy",
+    })
+    try:
+        with urllib.request.urlopen(reqq, timeout=25) as r:
+            d = json.loads(r.read())
+            return len(d.get("workflow_runs", [])) > 0
+    except Exception:
+        return None
+
+
 def main():
     if not PAT:
         log("缺少 GH_PAT")
@@ -160,8 +176,19 @@ def main():
         already = archive_exists(day_txt)
         diag("幂等检查 date=%s 存档=%s slot=%d"
              % (day_txt, {True: "有", False: "无", None: "查不清"}[already], SLOT))
-        if already is True or (already is None and SLOT > 0):
-            log("今天已有存档，跳过派发（防重复推送）")
+        skip, why = False, ""
+        if already is True:
+            skip, why = True, "今天已有存档"
+        elif SLOT > 0:
+            if already is None:
+                skip, why = True, "存档查不清（备份链保守跳过）"
+            else:
+                busy = signal_busy()
+                diag("备份检查 信号任务在跑=%s" % {True: "是", False: "否", None: "查不清"}[busy])
+                if busy is True:
+                    skip, why = True, "信号任务正在跑（备份链不抢发）"
+        if skip:
+            log("%s，跳过派发（防重复推送）" % why)
         else:
             post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (SIGNAL_REPO, SIGNAL_WF), {"ref": "main"})
             log("已派发信号任务")
