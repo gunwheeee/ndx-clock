@@ -20,7 +20,7 @@ on:
         required: false
         default: ""
       slot:
-        description: "槽位序号：目标时间 = 08:50 + slot×10 分钟"
+        description: "槽位序号：目标时间 = 08:50 + slot×15 分钟"
         required: false
         default: "0"
 
