@@ -8,7 +8,10 @@ PAT = os.environ.get("GH_PAT", "").strip()
 SIGNAL_REPO, SIGNAL_WF = "gunwheeee/ndx-signal", "daily.yml"
 CLOCK_REPO, CLOCK_WF = "gunwheeee/ndx-clock", "clock.yml"
 TARGET_H, TARGET_M = 8, 50
-MAX_SLEEP = 5 * 3600 + 20 * 60
+# 300 分钟（原来 320）：与 job timeout 350 分之间留 50 分钟换班余量。
+# 2026-12-09 的 #138 就是睡到换班点没成功派出下一棒、直接撞上 350 分 timeout 被杀，
+# 结果 a 链（08:50 槽位）永久消失，12-10 早上没人派发。余量必须够宽。
+MAX_SLEEP = 5 * 3600
 FIRE_WINDOW = 600
 LATE_GRACE = 4 * 3600
 GUARD = (os.environ.get("GUARD_INPUT") or "").strip() == "1"
@@ -16,7 +19,10 @@ GUARD_H, GUARD_M = 9, 15  # 哨兵复查时间（北京时间）
 EARLY_GRACE = 60  # 最多容忍提前 60 秒；再早就算「还没到」，交给下一棒继续睡
 BEAT_SEC = 30 * 60  # 心跳间隔：每 30 分钟留一行日志，用于判断长睡是否被掐断
 SLOT = int((os.environ.get("SLOT_INPUT") or "0").strip() or 0)  # 本链的槽位序号
-SLOT_MIN = 15  # 槽位间隔：实测信号任务要跑 7~9 分钟，错开 15 分钟才能让备份链看到存档
+# 槽位偏移（分钟）：0 = 主链 08:50；1 = 快兜底 08:52（主链一旦断，两分钟内就补上；
+# 主链正常时信号任务已经在跑，会被 busy 检查挡住，不会重复推送）；
+# 2 = 慢兜底 09:20（信号任务实测要跑 7~9 分钟，必须错开够久才看得到存档）。
+SLOT_OFFSET = {0: 0, 1: 2, 2: 30}
 CHAIN = (os.environ.get("CHAIN_INPUT") or "a").strip() or "a"
 
 
@@ -43,8 +49,8 @@ def next_target(after):
 
 
 def slot_shift(t):
-    """按槽位把目标时间错开，杜绝多条链在同一秒同时派发。"""
-    return t + timedelta(minutes=SLOT_MIN * SLOT)
+    """按槽位把目标时间错开：主链 08:50、快兜底 08:52、慢兜底 09:20。"""
+    return t + timedelta(minutes=SLOT_OFFSET.get(SLOT, SLOT * 15))
 
 
 def post(url, payload, tries=3):
@@ -72,6 +78,21 @@ def post(url, payload, tries=3):
         if i < tries - 1:
             time.sleep(5 * (i + 1))
     raise RuntimeError(last)
+
+
+def post_soft(url, payload, rounds=10, gap=30):
+    """派棒专用：失败绝不抛异常，多轮重试后再放弃。
+    一次网络抖动就把整条链弄断，代价太大（12-09 就是这么断的）。"""
+    for k in range(rounds):
+        try:
+            post(url, payload, tries=2)
+            return True
+        except Exception as e:
+            diag("派棒失败 第%d/%d轮 %s" % (k + 1, rounds, e))
+            if k < rounds - 1:
+                time.sleep(gap)
+    log("派棒连续 %d 轮失败，放弃本棒" % rounds)
+    return False
 
 
 def archive_exists(day):
@@ -108,6 +129,27 @@ def signal_busy():
         return None
 
 
+def catchup(now):
+    """启动即补漏：已经过了 08:50、还在推送窗口内、当天又没存档、信号也没在跑，
+    就立刻补发一次。这样只要还有任何一棒活着，那一天就不会真的漏掉。"""
+    if now.weekday() >= 5:
+        return
+    mins = now.hour * 60 + now.minute
+    if mins < TARGET_H * 60 + TARGET_M or mins > 15 * 60:
+        return
+    day = now.strftime("%Y-%m-%d")
+    already = archive_exists(day)
+    diag("补漏检查 date=%s 存档=%s" % (day, {True: "有", False: "无", None: "查不清"}[already]))
+    if already is not False:
+        return
+    busy = signal_busy()
+    diag("补漏检查 信号任务在跑=%s" % {True: "是", False: "否", None: "查不清"}[busy])
+    if busy is not False:
+        return
+    post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (SIGNAL_REPO, SIGNAL_WF), {"ref": "main"})
+    log("补漏：%s 当天无存档且无任务在跑，已补发一次" % day)
+
+
 def main():
     if not PAT:
         log("缺少 GH_PAT")
@@ -142,7 +184,7 @@ def main():
         if left <= 5:
             break
         if time.time() >= deadline:
-            log("本轮睡满 5h20m，还剩 %.0f 分钟交给下一棒" % (left / 60))
+            log("本轮睡满 %d 分钟，还剩 %.0f 分钟交给下一棒" % (MAX_SLEEP // 60, left / 60))
             break
         if time.time() - beat >= BEAT_SEC:
             beat = time.time()
@@ -170,23 +212,31 @@ def main():
     diag("判定 offset=%+.1f分 提前上限=60秒 迟到上限=%d分 结果=%s"
          % (offset / 60, LATE_GRACE // 60, reached))
 
+    if not reached:
+        # 换班 / 过期路径：顺手补一次「今天该发却没发」的漏
+        try:
+            catchup(datetime.now(BJT))
+        except Exception as e:
+            diag("补漏异常（不影响主流程）：%s" % e)
+
     if reached:
         diag("分支=到点派发")
         day_txt = target.astimezone(BJT).strftime("%Y-%m-%d")
         already = archive_exists(day_txt)
-        diag("幂等检查 date=%s 存档=%s slot=%d"
-             % (day_txt, {True: "有", False: "无", None: "查不清"}[already], SLOT))
+        diag("幂等检查 date=%s 存档=%s slot=%d chain=%s"
+             % (day_txt, {True: "有", False: "无", None: "查不清"}[already], SLOT, CHAIN))
         skip, why = False, ""
         if already is True:
             skip, why = True, "今天已有存档"
-        elif SLOT > 0:
-            if already is None:
-                skip, why = True, "存档查不清（备份链保守跳过）"
-            else:
-                busy = signal_busy()
-                diag("备份检查 信号任务在跑=%s" % {True: "是", False: "否", None: "查不清"}[busy])
-                if busy is True:
-                    skip, why = True, "信号任务正在跑（备份链不抢发）"
+        else:
+            # 所有槽位都要查「信号是不是正在跑」：快兜底 08:52 与主链只差 2 分钟，
+            # 主链正常时信号任务必然还在跑，靠这一步挡住，才不会重复推送。
+            busy = signal_busy()
+            diag("占用检查 信号任务在跑=%s" % {True: "是", False: "否", None: "查不清"}[busy])
+            if busy is True:
+                skip, why = True, "信号任务正在跑（不抢发）"
+            elif busy is None and SLOT > 0:
+                skip, why = True, "占用查不清（备份链保守跳过）"
         if skip:
             log("%s，跳过派发（防重复推送）" % why)
         else:
@@ -200,13 +250,12 @@ def main():
                 g = g_min
             if g.timestamp() <= time.time() + 60:
                 g = datetime.now(BJT) + timedelta(minutes=10)
-            try:
-                post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
-                     {"ref": "main", "inputs": {"target": str(int(g.timestamp())), "depth": "0",
-                                                "chain": CHAIN + "g", "guard": "1"}})
+            if post_soft("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
+                         {"ref": "main", "inputs": {"target": str(int(g.timestamp())), "depth": "0",
+                                                    "chain": CHAIN + "g", "guard": "1"}}):
                 log("哨兵已派出，目标 %s" % g.strftime("%F %T"))
-            except Exception as e:
-                log("哨兵派出失败（不影响主链）：%s" % e)
+            else:
+                log("哨兵派出失败（不影响主链）")
         nxt = slot_shift(next_target(datetime.now(BJT) + timedelta(minutes=FIRE_WINDOW // 60 + 5)))
     elif target.timestamp() > time.time():
         diag("分支=换班 距目标还有 %.0f 分" % ((target.timestamp() - time.time()) / 60))
@@ -217,10 +266,13 @@ def main():
         nxt = slot_shift(next_target(datetime.now(BJT)))
 
     log("下一棒目标 %s" % nxt.strftime("%F %T %a"))
-    post("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
-         {"ref": "main", "inputs": {"target": str(int(nxt.timestamp())), "depth": str(depth + 1),
-                                     "chain": CHAIN, "slot": str(SLOT)}})
-    log("下一棒已派出")
+    ok = post_soft("https://api.github.com/repos/%s/actions/workflows/%s/dispatches" % (CLOCK_REPO, CLOCK_WF),
+                   {"ref": "main", "inputs": {"target": str(int(nxt.timestamp())), "depth": str(depth + 1),
+                                              "chain": CHAIN, "slot": str(SLOT)}})
+    if ok:
+        log("下一棒已派出")
+    else:
+        log("下一棒派出失败！本链可能断，等别的链补漏")
     diag("收尾 本棒总耗时 %.1f 分 | 下一棒目标 %s"
          % ((time.time() - t_start) / 60, nxt.strftime("%F %T %a")))
 
