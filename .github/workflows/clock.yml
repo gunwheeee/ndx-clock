@@ -12,7 +12,7 @@ on:
         required: false
         default: "0"
       chain:
-        description: "链标识 a/b"
+        description: "链标识 a/b/c（g 结尾=哨兵）"
         required: false
         default: "a"
       guard:
@@ -20,7 +20,7 @@ on:
         required: false
         default: ""
       slot:
-        description: "槽位序号：目标时间 = 08:50 + slot×15 分钟"
+        description: "槽位：0=08:50 主链 / 1=08:52 快兜底 / 2=09:20 慢兜底"
         required: false
         default: "0"
 
